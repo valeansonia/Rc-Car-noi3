@@ -100,6 +100,24 @@ def likely_classes_for_category(category):
     return SHAPE_TO_LIKELY_CLASSES.get(category, set())
 
 
+# Culoare -> categorii de forma care folosesc acea culoare. Folosit cand
+# stim CULOAREA cu incredere, dar forma nu s-a putut determina clar (contur
+# ambiguu -- fundal aglomerat, marginea unui telefon/ecran etc.). Culoarea
+# singura tot elimina multe clase gresite (ex. rosu nu poate fi niciodata
+# "Drum cu prioritate", care e mereu galben) -- deci nu ar trebui penalizata
+# la fel de dur ca "nu stim nici macar culoarea".
+COLOR_TO_LIKELY_CLASSES = {
+    "red": SHAPE_TO_LIKELY_CLASSES["octagon_red"] | SHAPE_TO_LIKELY_CLASSES["triangle_red"] | SHAPE_TO_LIKELY_CLASSES["circle_red"],
+    "blue": SHAPE_TO_LIKELY_CLASSES["circle_blue"],
+    "yellow": SHAPE_TO_LIKELY_CLASSES["diamond_yellow"],
+}
+
+
+def likely_classes_for_color(color_name):
+    """Multimea claselor plauzibile stiind DOAR culoarea (forma nesigura)."""
+    return COLOR_TO_LIKELY_CLASSES.get(color_name, set())
+
+
 def label_for_class(class_id):
     """Traduce un class_id in eticheta afisata pe ecran.
 

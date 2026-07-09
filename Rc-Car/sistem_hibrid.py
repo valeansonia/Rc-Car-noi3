@@ -1,72 +1,19 @@
-"""
-sistem_hibrid.py  (v3.2 - detectie la distanta + eticheta "blocata" + corectie OCR viteza)
-------------------
-Sistem hibrid de detectie si clasificare a semnelor de circulatie:
-
-    Camera ZED 2 --> YOLOv8 (best.pt)  --> gaseste UNDE e semnul (bbox)
-                  --> MobileNetV2 (.h5) --> spune CE semn e (clasa GTSRB, 43 clase, RO)
-                  --> OCR cifre viteza  --> corecteaza limitele care NU exista in GTSRB (90/110/130)
-                  --> SignTracker        --> tine minte semnul intre cadre, ca sa nu
-                                              mai "palpaie" eticheta
-
-CE S-A SCHIMBAT FATA DE v3.1 (v3.2 -- fix pt confuzia 90->80 / 130->120):
-
-    PROBLEMA GASITA: modelul de clasificare (model_semne_v2.h5) e antrenat
-    pe GTSRB, care are DOAR 8 valori de viteza: 20/30/50/60/70/80/100/120.
-    Limitele folosite frecvent la noi -- 90 (extravilan), 110, 130
-    (autostrada) -- NU EXISTA ca si clase in acest model. Cand camera vede
-    un semn real de 90 sau 130 km/h, CNN-ul e OBLIGAT sa aleaga cea mai
-    apropiata clasa pe care o cunoaste -- de-aia apareau constant
-    90 -> 80 si 130 -> 120 (nu era o problema de rezolutie sau de tracker,
-    ci de vocabularul modelului).
-
-    FIX: pt orice semn rotund + rosu (sau orice detectie deja clasificata
-    ca limita de viteza), citim direct cifrele din crop prin segmentare de
-    contur + template matching (functia read_speed_limit_number() din
-    sign_detector.py, fara nicio dependinta noua, doar OpenCV):
-      - daca OCR-ul confirma o valoare care EXISTA in GTSRB, o folosim ca
-        sa "corectam" clasa CNN-ului acolo unde OCR-ul e mai increzator;
-      - daca OCR-ul citeste o valoare care NU exista in GTSRB (90/110/130),
-        afisam direct acea valoare (eticheta "Limita XX km/h"), ocolind
-        limitarea de 43 de clase a modelului;
-      - daca segmentarea cifrelor nu iese curat (semn prea mic/neclar/
-        blurat), functia intoarce "nu stiu" si ramanem la ce a zis CNN-ul
-        ca inainte -- deci acest fix nu poate strica ce mergea deja, poate
-        doar corecta cazurile 90/110/130 (si, ca bonus, 60 vs 80 cand OCR-ul
-        e suficient de increzator).
-
-    Restul (detectie la distanta, scanare pe tile-uri, "blocarea" etichetei
-    dupa recunoastere) e neschimbat fata de v3.1 -- vezi comentariile de mai
-    jos, la fiecare sectiune.
-
-Cerinte (neschimbate, + eventual h5py pt debugging, nu e nevoie in productie):
-    pip install ultralytics
-
-Fisiere necesare in acelasi folder:
-    - sistem_hibrid.py          (acesta)
-    - sign_detector.py          (imbunatatit, cu OCR cifre viteza)
-    - gtsrb_labels.py           (imbunatatit, cu label_for_class())
-    - model_semne_v2.h5         (modelul de clasificare)
-    - best.pt / yolov8_semne.pt (modelul YOLO de detectie -- pune numele EXACT mai jos)
-"""
-
 import os
-# NU mai ascundem GPU-ul la nivel de proces (CUDA_VISIBLE_DEVICES) -- placa
-# video trebuie sa ramana vizibila pt SDK-ul ZED 2, care foloseste CUDA ca sa
-# calculeze harta de adancime (distanta pana la semn). TensorFlow e in
-# continuare fortat pe CPU, dar DOAR pt el, in sign_detector.py (vezi
-# tf.config.set_visible_devices([], "GPU") de acolo) -- asa ZED-ul isi
-# pastreaza accesul la GPU si adancimea chiar merge.
 
 import sys
-sys.path.append("/home/wsadmin/.local/lib/python3.12/site-packages")
+# cale specifica mediului de dezvoltare (venv-ul de pe laptopul de test) --
+# o adaugam DOAR daca exista, ca sa nu strice rularea pe alt calculator
+# (ex. Jetson-ul de pe masina) unde folderul asta nu exista deloc.
+_dev_site_packages = os.path.expanduser("~/.local/lib/python3.12/site-packages")
+if os.path.isdir(_dev_site_packages) and _dev_site_packages not in sys.path:
+    sys.path.append(_dev_site_packages)
 
 import time
 from collections import deque, Counter
 
 import cv2
 import numpy as np
-import pyzed.sl as sl                       # noqa: F401  (path setup)
+import pyzed.sl as sl                   
 
 from ultralytics import YOLO
 
@@ -83,13 +30,14 @@ from gtsrb_labels import (
     SPEED_LIMIT_CLASSES,
     label_for_class,
     likely_classes_for_category,
+    likely_classes_for_color,
 )
 
 
 # =====================================================================
 # CONFIG
 # =====================================================================
-YOLO_MODEL_PATH = "yolov8_semne.pt"    # ATENTIE: pune aici numele EXACT al fisierului tau .pt
+YOLO_MODEL_PATH = "yolov8_semne.pt"    
 CLASSIFIER_MODEL_PATH = "model_semne_v2.h5"
 
 # =====================================================================
@@ -131,6 +79,14 @@ SPEED_YOLO_CLASS_IDS = {39, 40, 41, 42, 43, 44, 45, 46}
 # folosim direct (fara sa mai trecem prin CNN-ul mic). Daca YOLO nu e
 # suficient de sigur, cadem pe calea veche (safety net), nu pierdem nimic.
 YOLO_CLASS_CONF_THRESHOLD = 0.35
+
+# Cand un semn NU apare deloc pe ecran (mai ales de la distanta), nu se
+# poate sti fara sa vezi "in interiorul" pipeline-ului daca (a) YOLO nici nu
+# a gasit vreo cutie acolo, sau (b) a gasit-o, dar a fost respinsa mai
+# departe (CNN nesigur, sau forma/culoarea nu se potrivesc). Cu asta pe
+# True, se tiparesc in consola toate cutiile respinse, cu motivul exact.
+# Pune False cand nu mai ai nevoie (umple consola).
+DEBUG_PRINT_REJECTIONS = True
 
 # --- praguri de detectie / clasificare ---
 YOLO_CONF_THRESHOLD = 0.25          # cobort de la 0.35 -> prinde si semnele mici/departate
@@ -196,24 +152,59 @@ FRAME_FPS = 30
 # fizice; ZED_RESOLUTION de mai jos e rezolutia PE OCHI (nu latimea totala
 # a perechii stereo, cum era FRAME_WIDTH inainte).
 ZED_RESOLUTION = sl.RESOLUTION.HD720        # 1280x720 pe ochi -- acelasi cadru ca inainte (2560/2 x 720)
-# PERFORMANCE dadea citiri de adancime vizibil instabile (sarea de la un
-# cadru la altul chiar si pt un semn tinut nemiscat) -- QUALITY e un pas
-# binecunoscut de precizie in SDK-ul ZED, cu un cost de viteza moderat;
-# calculul de adancime ruleaza pe GPU, separat de bucla CPU de YOLO/CNN, deci
-# nu ar trebui sa incetineasca deloc partea de detectie/clasificare.
-ZED_DEPTH_MODE = sl.DEPTH_MODE.QUALITY
-ZED_DEPTH_MIN_M = 0.3                       # sub atat, adancimea ZED e oricum nesigura (prea aproape de senzor)
+# Am incercat QUALITY pt citiri de adancime mai stabile, dar zed.grab()
+# ASTEAPTA sincron pana se termina calculul de adancime al cadrului curent
+# -- deci un mod de adancime mai lent incetineste direct TOATA bucla (nu
+# doar partea de distanta, cum credeam), facand camera sa se simta lenta/
+# incetinita. Revenim la PERFORMANCE pt viteza maxima -- stabilitatea
+# distantei o pastram in continuare prin filtrare software (istoric +
+# mediana + netezire exponentiala in _Track.update(), vezi mai jos), care
+# functioneaza indiferent de modul de adancime folosit.
+ZED_DEPTH_MODE = sl.DEPTH_MODE.PERFORMANCE
+# Urcat de la 0.3 -> 0.5 -- testat direct pe camera: sub 0.5m, ZED-ul nu mai
+# poate calcula corect adancimea (cei doi ochi stereo n-au cum sa "compare"
+# corect imaginea la distanta prea mica) si intoarce valori aiurea (mari,
+# fara legatura cu distanta reala), nu doar zgomot mic. Aceasta valoare e
+# folosita SI ca prag pt SDK-ul ZED insusi (init_params.depth_minimum_
+# distance, mai jos) -- deci camera nici nu mai incearca sa calculeze
+# adancime sub 0.5m, in loc sa "ghiceasca" gresit si sa ne dea un numar mare
+# si fals pe care ar trebui sa-l filtram noi ulterior.
+ZED_DEPTH_MIN_M = 0.5                  # sub atat, adancimea ZED e oricum nesigura (prea aproape de senzor)
 ZED_DEPTH_MAX_M = 20.0                      # peste atat, nu ne intereseaza (semnul oricum abia se distinge)
+# La distanta mica, stereo matching-ul poate sa se "agate" de o potrivire
+# gresita si sa intoarca un numar FALS dar CONSISTENT intre pixeli vecini
+# (nu doar zgomot) -- SDK-ul ZED are un indicator de incredere per-pixel
+# pt exact asta; ii cerem sa arunce (NaN) pixelii sub acest prag, la sursa.
+ZED_CONFIDENCE_THRESHOLD = 80                # 0-100; SDK implicit 100 (accepta tot, inclusiv nesigur)
 DISTANCE_BOX_MARGIN_RATIO = 0.25            # ignoram marginea cutiei la esantionarea adancimii (fundal/contur semn)
+MIN_VALID_DEPTH_COVERAGE = 0.25             # cat % din zona centrala trebuie sa aiba citiri valide
+MAX_RELATIVE_DEPTH_MAD = 0.25               # imprastiere maxima acceptata (relativ la mediana) intr-un grup de citiri
+DISTANCE_NEAR_PERCENTILE = 20               # semnul e mereu suprafata din FATA -- percentil mic, nu mediana (50)
+MIN_NEAR_CLUSTER_FRACTION = 0.15            # trebuie sa existe un grup coerent de pixeli langa reperul "apropiat"
+# A DOUA metoda, INDEPENDENTA de stereo: distanta din marimea APARENTA
+# (in pixeli) a cutiei semnului, folosind distanta focala reala a camerei
+# (din calibrare) si o dimensiune reala presupusa pt semn. Formula clasica
+# de camera obscura: distanta = (marime_reala_m * focala_px) / marime_px.
+# Nu sufera de acelasi mod de defectare ca stereo la distanta mica (nu
+# "aliaseaza" catre o valoare mare gresita) -- e mai putin precisa in
+# general (depinde de o dimensiune presupusa, nu una masurata exact), dar
+# e o a doua parere independenta, utila exact cand stereo o ia razna.
+# Masurat direct de utilizator: semnele de test (printate, tinute in mana)
+# au diametrul de 6cm (raza 3cm) -- NU un semn real de circulatie (60-90cm).
+# Cu presupunerea gresita de 0.60m, distanta monoculara ieșea de ~10x prea
+# mare (confirmat: 7m afisat pt 1m real). Daca schimbi tipul de semn de
+# test (alta dimensiune), actualizeaza valoarea asta la fel.
+ASSUMED_SIGN_SIZE_M = 0.06                  # diametrul REAL al semnului de test (m) -- masurat, 6cm
+MAX_STEREO_MONO_DISAGREEMENT_RATIO = 1.8    # daca stereo si monocular difera cu mai mult de atat, avem incredere in monocular
 # O SINGURA citire de adancime poate sari mult intre cadre (zgomot de
 # stereo matching, gauri in harta de adancime) -- pastram un mic istoric de
 # citiri BRUTE recente per track si folosim MEDIANA lor (robusta la un
-# outlier izolat) inainte de netezirea exponentiala finala. Alpha-ul de
-# netezire a fost si el coborat (0.25 -> 0.15) pt un rezultat mult mai
-# stabil cand semnul chiar nu se misca -- raspunde putin mai incet la
-# schimbari reale de distanta, dar nu mai "tremura" pe loc.
-DISTANCE_HISTORY_LEN = 5
-DISTANCE_SMOOTHING_ALPHA = 0.15             # netezire intre cadre (media exponentiala), dupa filtrarea prin mediana
+# outlier izolat) inainte de netezirea exponentiala finala. Coborat si mai
+# mult (0.25 -> 0.15 -> 0.10), plus istoric usor mai lung (5 -> 7), pt o
+# citire vizibil mai lina -- raspunde ceva mai incet la schimbari reale de
+# distanta, dar tremura mult mai putin.
+DISTANCE_HISTORY_LEN = 7
+DISTANCE_SMOOTHING_ALPHA = 0.10             # netezire intre cadre (media exponentiala), dupa filtrarea prin mediana
 
 # ---- setari pentru tracker-ul anti-flicker ----
 TRACK_IOU_MATCH_THRESHOLD = 0.30    # usor mai permisiv (semnele mici se misca mai mult relativ la marimea lor)
@@ -266,37 +257,88 @@ DISPLAY_GRACE_FRAMES = FAR_SCAN_EVERY_N_FRAMES
 # =====================================================================
 # ADANCIME (distanta pana la semn) -- citita din harta de adancime a ZED 2
 # =====================================================================
-def estimate_distance_m(depth_map, bbox):
-    """Citeste distanta (in metri) pana la semnul din `bbox`, folosind harta
-    de adancime calculata de ZED 2 din perechea stereo.
+# Distanta focala reala a camerei (in pixeli), citita din calibrarea ZED
+# dupa ce camera se deschide (vezi open_zed_camera()) -- folosita pt
+# estimarea monoculara de mai jos. Ramane None daca nu s-a putut citi
+# (ex. testare fara camera reala), caz in care folosim doar stereo.
+_CAMERA_FOCAL_PX = None
 
-    De ce mediana pe o zona centrala si nu un singur pixel din centrul
-    cutiei: harta de adancime a ZED are frecvent "gauri" (NaN/inf) exact pe
-    marginile/conturul obiectelor (acolo unde stereo matching-ul esueaza),
-    iar un singur pixel putea pica exact intr-o astfel de gaura sau pe
-    fundal (daca bbox-ul YOLO e putin mai mare decat semnul real). Folosim
-    mediana valorilor valide dintr-o zona centrala (fara marginea cutiei),
-    ceea ce da o citire stabila chiar daca o parte din zona e invalida.
 
-    Returneaza distanta in metri (float) sau None daca nu avem harta de
-    adancime sau nu exista nicio citire valida in zona (semn prea aproape/
-    departe de limitele senzorului, sau zona complet in "gaura" de adancime).
+def _estimate_distance_from_box_size_m(bbox):
+    """A DOUA metoda, independenta de harta de adancime: distanta din
+    marimea APARENTA (in pixeli) a cutiei semnului, cu formula clasica de
+    camera obscura: distanta = (marime_reala_m * focala_px) / marime_px.
+
+    Nu e la fel de precisa ca stereo (depinde de o dimensiune presupusa a
+    semnului, nu una masurata), dar NU sufera de modul de defectare specific
+    stereo la distanta mica (stereo matching care "aliaseaza" catre o
+    valoare mare gresita) -- e o a doua parere independenta, folosita ca
+    plasa de siguranta cand cele doua metode nu sunt de acord.
     """
-    if depth_map is None:
+    if _CAMERA_FOCAL_PX is None:
         return None
+    _, _, w, h = bbox
+    apparent_px = max(w, h)
+    if apparent_px <= 0:
+        return None
+    return (ASSUMED_SIGN_SIZE_M * _CAMERA_FOCAL_PX) / apparent_px
 
-    x, y, w, h = bbox
-    mx, my = int(w * DISTANCE_BOX_MARGIN_RATIO), int(h * DISTANCE_BOX_MARGIN_RATIO)
-    x0, y0 = max(0, x + mx), max(0, y + my)
-    x1, y1 = min(depth_map.shape[1], x + w - mx), min(depth_map.shape[0], y + h - my)
-    if x1 <= x0 or y1 <= y0:
-        return None
 
-    region = depth_map[y0:y1, x0:x1]
-    valid = region[np.isfinite(region) & (region >= ZED_DEPTH_MIN_M) & (region <= ZED_DEPTH_MAX_M)]
-    if valid.size == 0:
-        return None
-    return float(np.median(valid))
+def estimate_distance_m(depth_map, bbox):
+    """Citeste distanta (in metri) pana la semnul din `bbox`, combinand DOUA
+    metode independente:
+
+    1. STEREO (harta de adancime ZED): mai precisa in general, dar poate
+       "alia" catre o valoare mare gresita la distanta mica (stereo
+       matching-ul se "agata" de o potrivire incorecta). Folosim un
+       percentil mic (nu mediana) ca reper -- semnul e mereu suprafata din
+       FATA fata de orice fundal vizibil prin marginile cutiei -- plus
+       verificari de acoperire minima si coerenta (MAD) a grupului gasit.
+
+    2. MONOCULAR (marimea aparenta a cutiei in pixeli + distanta focala a
+       camerei): nu sufera de acelasi mod de defectare, dar e mai putin
+       precisa (presupune o dimensiune tipica de semn).
+
+    Cand cele doua NU sunt de acord (raport peste
+    MAX_STEREO_MONO_DISAGREEMENT_RATIO), avem incredere in monocular --
+    stereo e cea care se defecteaza tipic la distanta mica, nu monocular.
+
+    Returneaza distanta in metri (float) sau None daca nicio metoda nu a
+    putut da o citire.
+    """
+    mono_estimate = _estimate_distance_from_box_size_m(bbox)
+    stereo_estimate = None
+
+    if depth_map is not None:
+        x, y, w, h = bbox
+        mx, my = int(w * DISTANCE_BOX_MARGIN_RATIO), int(h * DISTANCE_BOX_MARGIN_RATIO)
+        x0, y0 = max(0, x + mx), max(0, y + my)
+        x1, y1 = min(depth_map.shape[1], x + w - mx), min(depth_map.shape[0], y + h - my)
+
+        if x1 > x0 and y1 > y0:
+            region = depth_map[y0:y1, x0:x1]
+            finite_mask = np.isfinite(region) & (region >= ZED_DEPTH_MIN_M) & (region <= ZED_DEPTH_MAX_M)
+            valid = region[finite_mask]
+
+            if valid.size > 0 and (valid.size / finite_mask.size) >= MIN_VALID_DEPTH_COVERAGE:
+                near_estimate = float(np.percentile(valid, DISTANCE_NEAR_PERCENTILE))
+                near_cluster = valid[np.abs(valid - near_estimate) <= near_estimate * MAX_RELATIVE_DEPTH_MAD]
+                if near_cluster.size / valid.size >= MIN_NEAR_CLUSTER_FRACTION:
+                    stereo_estimate = float(np.median(near_cluster))
+
+    if stereo_estimate is None:
+        return mono_estimate
+    if mono_estimate is None:
+        return stereo_estimate
+
+    # daca cele doua metode sunt de acord (in limita raportului), stereo e
+    # mai precisa -- o folosim. Daca NU sunt de acord, stereo e cea
+    # suspecta (modul ei de defectare e specific distantei mici); avem
+    # incredere in monocular.
+    ratio = max(stereo_estimate, mono_estimate) / max(min(stereo_estimate, mono_estimate), 1e-6)
+    if ratio > MAX_STEREO_MONO_DISAGREEMENT_RATIO:
+        return mono_estimate
+    return stereo_estimate
 
 
 # =====================================================================
@@ -666,6 +708,22 @@ def _detect_shape_color(roi_strict):
             else MIN_COLOR_COVERAGE_RATIO
         )
         color_name = best_color if best_coverage >= min_coverage_needed else None
+
+        # "romb" e valid DOAR cu galben (drum cu prioritate) -- niciun semn
+        # real nu e romb+rosu sau romb+albastru. Testat direct (log de
+        # depanare): un semn rotund, afisat pe ecranul unui telefon (cu
+        # chenar dreptunghiular de pagina web in jur), era detectat gresit
+        # ca "diamond" -- aproximarea de contur (approxPolyDP) prinde usor
+        # 4 colturi cand fundalul e aglomerat (marginea telefonului, alte
+        # poze de semne alaturate etc.), nu doar la un romb real. Daca
+        # vedem "diamond" cu alta culoare decat galben, e aproape sigur o
+        # greseala de contur, nu o forma reala -- o tratam ca "necunoscuta"
+        # (penalizare mai blanda), nu ca "forma gresita confirmata"
+        # (penalizare foarte dura), ca sa nu prabusim o clasificare CNN
+        # foarte sigura (85-100%) doar din cauza unui contur gresit citit.
+        if shape_name == "diamond" and color_name != "yellow":
+            shape_name = None
+
         return shape_name, color_name
     except Exception:
         return None, None
@@ -728,7 +786,21 @@ def detect_and_classify_hybrid(frame_bgr, detector, classifier, frame_idx=0,
             return False
         return True
 
+    boxes_before_shape_filter = len(raw_boxes)
     raw_boxes = [b for b in raw_boxes if _is_plausible_sign_box(b[0], b[1], b[2], b[3])]
+    if DEBUG_PRINT_REJECTIONS and boxes_before_shape_filter > len(raw_boxes):
+        print(f"[debug] YOLO a gasit {boxes_before_shape_filter} cutii brute, "
+              f"{boxes_before_shape_filter - len(raw_boxes)} respinse de filtrul "
+              f"aspect/arie (probabil prea alungite sau prea mari)")
+
+    # status periodic (o data pe ~secunda, nu la fiecare cadru) -- util ca sa
+    # vezi in consola daca YOLO gaseste MACAR o cutie candidat cand tii
+    # semnul departe. Daca numarul asta scade la 0 exact cand semnul e
+    # departe, problema e la LOCALIZARE (YOLO nu-l mai vede deloc acolo), nu
+    # la clasificare -- iar liniile "[debug] respins" de mai jos nu vor mai
+    # aparea deloc pt semnul ala (nu ajunge pana acolo in pipeline).
+    if DEBUG_PRINT_REJECTIONS and frame_idx % 30 == 0:
+        print(f"[debug] cadru {frame_idx}: {len(raw_boxes)} cutii candidat dupa filtrul aspect/arie")
 
     merged_boxes = _merge_boxes_nms(raw_boxes)
 
@@ -827,19 +899,36 @@ def detect_and_classify_hybrid(frame_bgr, detector, classifier, frame_idx=0,
             continue
 
         cls_id, conf = classifier.predict(roi)
+        raw_cnn_cls_id, raw_cnn_conf = cls_id, conf   # pt debug, inainte de orice penalizare
 
         # shape_name/color_name au fost DEJA calculate mai sus (o singura
         # data, refolosite si de calea rapida) -- doar le aplicam ca
         # penalizare pe decizia CNN-ului, ca inainte.
         if use_shape_prior and box_big_enough:
-            if shape_name is None or color_name is None:
-                conf *= SHAPE_COLOR_UNKNOWN_PENALTY
-            else:
+            if shape_name is not None and color_name is not None:
                 category = shape_color_to_category(shape_name, color_name)
                 if category is None:
                     conf *= SHAPE_COLOR_NO_MATCH_PENALTY
                 elif cls_id not in likely_classes_for_category(category):
                     conf *= SHAPE_COLOR_PENALTY
+            elif color_name is not None:
+                # Culoarea e cunoscuta cu incredere, doar forma nu s-a putut
+                # determina clar (contur ambiguu -- fundal aglomerat, ecran
+                # de telefon etc.). Verificat direct (log de depanare): un
+                # "Sens interzis" clasificat de CNN cu 100% incredere era
+                # prabusit la 15% pt ca forma iesise gresit "diamond" -- desi
+                # CULOAREA (rosu) era corect citita si prin ea insasi exclude
+                # deja multe clase gresite (ex. rosu nu poate fi niciodata
+                # "Drum cu prioritate", mereu galben). Penalizare mult mai
+                # blanda cand doar culoarea confirma clasa.
+                if cls_id in likely_classes_for_color(color_name):
+                    conf *= SHAPE_COLOR_PENALTY
+                else:
+                    conf *= SHAPE_COLOR_NO_MATCH_PENALTY
+            else:
+                # nici macar culoarea nu s-a putut determina -- cel mai
+                # nesigur caz, penalizare cea mai dura
+                conf *= SHAPE_COLOR_UNKNOWN_PENALTY
 
         if ENABLE_SPEED_OCR_OVERRIDE and (
             (shape_name == "circle" and color_name == "red") or cls_id in SPEED_LIMIT_CLASSES
@@ -856,6 +945,11 @@ def detect_and_classify_hybrid(frame_bgr, detector, classifier, frame_idx=0,
                 conf = min(1.0, conf * OCR_VOTE_BOOST)
 
         if conf < cls_conf:
+            if DEBUG_PRINT_REJECTIONS:
+                print(f"[debug] RESPINS: CNN a zis '{label_for_class(raw_cnn_cls_id)}' "
+                      f"({raw_cnn_conf*100:.0f}% brut -> {conf*100:.0f}% dupa penalizari) "
+                      f"-- prag necesar {cls_conf*100:.0f}%. "
+                      f"cutie={w}x{h}px forma={shape_name} culoare={color_name}")
             continue
 
         # --- 4) distanta pana la semn (adancime Z), din harta ZED ----------
@@ -900,6 +994,73 @@ def draw_hybrid_detections(frame_bgr, detections):
 
     return out
 
+
+def debug_dump_distance_histogram(frame_bgr, depth_map, det, out_path):
+    """Diagnostic vizual pt distanta: salveaza o imagine cu (1) cutia YOLO
+    intreaga vs. zona INTERNA folosita efectiv la calculul adancimii, si
+    (2) histograma valorilor de adancime din acea zona, cu percentila
+    "apropiata" folosita ca reper, mediana simpla (pt comparatie) si
+    rezultatul final afisat marcate cu linii verticale.
+
+    Apelata din main() cand apesi tasta 'h' in timpul rularii -- vezi acolo.
+    """
+    import matplotlib
+    matplotlib.use("Agg")   # fara fereastra separata -- doar salvam fisierul
+    import matplotlib.pyplot as plt
+
+    x, y, w, h = det["bbox"]
+    mx, my = int(w * DISTANCE_BOX_MARGIN_RATIO), int(h * DISTANCE_BOX_MARGIN_RATIO)
+    x0, y0 = max(0, x + mx), max(0, y + my)
+    x1, y1 = min(depth_map.shape[1], x + w - mx), min(depth_map.shape[0], y + h - my)
+
+    vis = frame_bgr.copy()
+    cv2.rectangle(vis, (x, y), (x + w, y + h), (0, 220, 255), 2)       # cutia YOLO INTREAGA
+    cv2.rectangle(vis, (x0, y0), (x1, y1), (0, 0, 255), 2)             # zona INTERNA (fara margine) folosita la adancime
+    pad = 25
+    y0c, y1c = max(0, y - pad), min(frame_bgr.shape[0], y + h + pad)
+    x0c, x1c = max(0, x - pad), min(frame_bgr.shape[1], x + w + pad)
+    crop_vis = vis[y0c:y1c, x0c:x1c]
+
+    region = depth_map[y0:y1, x0:x1] if (x1 > x0 and y1 > y0) else np.array([])
+    finite_mask = np.isfinite(region) & (region >= ZED_DEPTH_MIN_M) & (region <= ZED_DEPTH_MAX_M) if region.size else np.array([])
+    valid = region[finite_mask] if region.size else np.array([])
+
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
+
+    axes[0].imshow(cv2.cvtColor(crop_vis, cv2.COLOR_BGR2RGB))
+    axes[0].set_title("Galben = cutia YOLO intreaga\nRosu = zona folosita la calculul adancimii")
+    axes[0].axis("off")
+
+    if valid.size > 0:
+        axes[1].hist(valid, bins=30, color="#4c72b0", edgecolor="white")
+        near_estimate = float(np.percentile(valid, DISTANCE_NEAR_PERCENTILE))
+        median = float(np.median(valid))
+        axes[1].axvline(near_estimate, color="green", linestyle="--",
+                         label=f"percentila {DISTANCE_NEAR_PERCENTILE} (reper 'apropiat') = {near_estimate:.2f}m")
+        axes[1].axvline(median, color="orange", linestyle="--",
+                         label=f"mediana simpla (pt comparatie) = {median:.2f}m")
+        final = det.get("distance_m")
+        if final is not None:
+            axes[1].axvline(final, color="red", linewidth=2,
+                             label=f"AFISAT pe ecran = {final:.2f}m")
+        axes[1].set_xlabel("adancime citita (m)")
+        axes[1].set_ylabel("numar de pixeli")
+        axes[1].legend(fontsize=8, loc="upper right")
+        axes[1].set_title(f"{valid.size} pixeli valizi din {finite_mask.size} in zona (rosie)")
+    else:
+        axes[1].text(0.5, 0.5, "Niciun pixel valid\nin zona esantionata\n(prea aproape / gaura totala)",
+                      ha="center", va="center")
+        axes[1].axis("off")
+
+    mono = _estimate_distance_from_box_size_m(det["bbox"])
+    subtitle = f"{det['label_ro']}"
+    if mono is not None:
+        subtitle += f"  |  estimare monoculara (din marimea cutiei) = {mono:.2f}m"
+    fig.suptitle(subtitle)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=110)
+    plt.close(fig)
+
 # MAIN (camera) -- deschisa prin SDK-ul ZED, ca sa avem si harta de adancime
 
 def open_zed_camera():
@@ -927,6 +1088,21 @@ def open_zed_camera():
     res = cam_info.camera_configuration.resolution
     print(f"Camera ZED 2 pornita -- rezolutie pe ochi: {res.width}x{res.height} "
           f"@ {cam_info.camera_configuration.fps:.0f} FPS, mod adancime: {ZED_DEPTH_MODE}.")
+
+    # citim distanta focala reala (px) din calibrare, o singura data, pt
+    # estimarea monoculara de rezerva din estimate_distance_m()
+    global _CAMERA_FOCAL_PX
+    try:
+        _CAMERA_FOCAL_PX = float(
+            cam_info.camera_configuration.calibration_parameters.left_cam.fx
+        )
+        print(f"Distanta focala citita din calibrare: {_CAMERA_FOCAL_PX:.1f}px "
+              "(folosita ca rezerva/verificare pt distanta).")
+    except Exception:
+        print("Atentie: nu am putut citi distanta focala din calibrare -- "
+              "estimarea de rezerva (monoculara) pt distanta e dezactivata.")
+        _CAMERA_FOCAL_PX = None
+
     return zed
 
 
@@ -936,6 +1112,7 @@ def main():
     tracker = SignTracker()
 
     runtime_params = sl.RuntimeParameters()
+    runtime_params.confidence_threshold = ZED_CONFIDENCE_THRESHOLD
     image_mat = sl.Mat()
     depth_mat = sl.Mat()
 
@@ -972,8 +1149,20 @@ def main():
 
             cv2.imshow("Sistem Hibrid - YOLO + MobileNetV2", cadru_final)
 
-            if cv2.waitKey(1) & 0xFF == ord('q'):
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord('q'):
                 break
+            if key == ord('h') and detectii_stabile:
+                # 'h' = salveaza un diagnostic vizual (cutie + zona folosita
+                # + histograma adancimii) pt cel mai mare semn de pe ecran
+                biggest = max(detectii_stabile, key=lambda d: d["bbox"][2] * d["bbox"][3])
+                ts = time.strftime("%Y%m%d_%H%M%S")
+                out_path = f"debug_distanta_{ts}.png"
+                try:
+                    debug_dump_distance_histogram(cadru_stang, depth_map, biggest, out_path)
+                    print(f"Diagnostic distanta salvat: {out_path}")
+                except Exception as e:
+                    print(f"Nu am putut salva diagnosticul: {e}")
     finally:
         zed.close()
         cv2.destroyAllWindows()

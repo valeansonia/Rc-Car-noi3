@@ -86,7 +86,7 @@ YOLO_CLASS_CONF_THRESHOLD = 0.35
 # departe (CNN nesigur, sau forma/culoarea nu se potrivesc). Cu asta pe
 # True, se tiparesc in consola toate cutiile respinse, cu motivul exact.
 # Pune False cand nu mai ai nevoie (umple consola).
-DEBUG_PRINT_REJECTIONS = True
+DEBUG_PRINT_REJECTIONS = False  # pus pe True doar temporar, cat am cautat bug-ul cu "romb" -- lasat pornit incetinea camera (print() e lent, in special in terminal grafic), acum ca bug-ul e reparat il lasam oprit
 
 # --- praguri de detectie / clasificare ---
 YOLO_CONF_THRESHOLD = 0.25          # cobort de la 0.35 -> prinde si semnele mici/departate
@@ -631,20 +631,30 @@ def _generate_tiles(w_img, h_img, grid=TILE_GRID, overlap_ratio=TILE_OVERLAP_RAT
     return tiles
 
 
-def _run_yolo_on_region(detector, frame_bgr, region, conf, imgsz):
-    """Ruleaza YOLO doar pe o bucata (tile) din imagine, marita separat la
-    `imgsz`."""
-    x0, y0, x1, y1 = region
-    crop = frame_bgr[y0:y1, x0:x1]
-    if crop.size == 0:
+def _run_yolo_on_regions(detector, frame_bgr, regions, conf, imgsz):
+    """Ruleaza YOLO pe toate tile-urile DINTR-O DATA (batched inference),
+    nu unul cate unul -- acelasi rezultat (aceleasi cutii, aceeasi
+    rezolutie/prag per tile), dar un singur apel catre model in loc de
+    N apeluri separate e mult mai eficient (mai putin overhead per apel)."""
+    crops, offsets = [], []
+    for (x0, y0, x1, y1) in regions:
+        crop = frame_bgr[y0:y1, x0:x1]
+        if crop.size == 0:
+            continue
+        crops.append(crop)
+        offsets.append((x0, y0))
+
+    if not crops:
         return []
 
-    results = detector.predict(
-        crop, conf=conf, imgsz=imgsz, verbose=False, device="cpu",
-    )[0]
+    all_results = detector.predict(
+        crops, conf=conf, imgsz=imgsz, verbose=False, device="cpu",
+    )
 
     boxes = []
-    if results.boxes is not None and len(results.boxes) > 0:
+    for results, (x0, y0) in zip(all_results, offsets):
+        if results.boxes is None or len(results.boxes) == 0:
+            continue
         xyxy = results.boxes.xyxy.cpu().numpy()
         confs = results.boxes.conf.cpu().numpy()
         clss = results.boxes.cls.cpu().numpy().astype(int)
@@ -759,11 +769,10 @@ def detect_and_classify_hybrid(frame_bgr, detector, classifier, frame_idx=0,
 
     # --- 2) din cand in cand, o trecere suplimentara PE TILE-URI ---
     if ENABLE_FAR_SCAN and (frame_idx % FAR_SCAN_EVERY_N_FRAMES == 0):
-        for region in _generate_tiles(w_img, h_img):
-            raw_boxes.extend(
-                _run_yolo_on_region(detector, frame_bgr, region,
-                                     FAR_YOLO_CONF_THRESHOLD, FAR_SCAN_IMGSZ)
-            )
+        raw_boxes.extend(
+            _run_yolo_on_regions(detector, frame_bgr, _generate_tiles(w_img, h_img),
+                                  FAR_YOLO_CONF_THRESHOLD, FAR_SCAN_IMGSZ)
+        )
 
     # IMPORTANT: filtram forma/aria PE CUTIILE BRUTE, INAINTE de combinarea
     # (dedup) intre trecerea de baza si tile-uri. Motiv: daca mai multe

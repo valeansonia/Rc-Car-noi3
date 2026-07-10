@@ -5,6 +5,14 @@
 # Trimite-mi tot ce apare in terminal dupa ce ruleaza, ca sa stiu exact ce trebuie instalat.
 
 echo "=================================================="
+echo " 0. Sistem de operare + arhitectura (important -- ROS2 Humble"
+echo "    se instaleaza diferit pe Ubuntu 20.04 fata de 22.04)"
+echo "=================================================="
+cat /etc/os-release | grep -E "^(NAME|VERSION)="
+echo "Arhitectura: $(uname -m)"
+echo ""
+
+echo "=================================================="
 echo " 1. ROS2 -- e instalat pe masina asta?"
 echo "=================================================="
 if [ -d /opt/ros ]; then

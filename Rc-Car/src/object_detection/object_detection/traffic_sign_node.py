@@ -7,12 +7,21 @@
 #
 # De ce deschidem camera ZED direct prin SDK-ul pyzed (ca in sistem_hibrid.py)
 # si NU prin topicul /ZEDcam/image_raw (folosit de lateral_control): topicul
-# ala vine de la usb_cam, care trateaza ZED-ul ca pe o camera 2D obisnuita
+# ala venea de la usb_cam, care trateaza ZED-ul ca pe o camera 2D obisnuita
 # si NU calculeaza harta de adancime. Fara harta de adancime nu putem
 # calcula distanta reala pana la semn (vezi estimate_distance_m in
-# sistem_hibrid.py). Consecinta: acest nod NU poate rula in acelasi timp
-# cu instanta ZEDcam din lateral_control.launch.py -- ambele ar incerca sa
-# deschida aceeasi camera fizica.
+# sistem_hibrid.py).
+#
+# Consecinta: camera fizica poate fi deschisa de UN SINGUR proces odata, deci
+# acest nod NU mai poate rula in acelasi timp cu instanta ZEDcam (usb_cam)
+# din lateral_control.launch.py -- s-ar bate pe cameria. Solutia: acest nod
+# devine SINGURUL care deschide camera, si el insusi RE-PUBLICA imaginea
+# stanga (VIEW.LEFT) pe /ZEDcam/image_raw, ca sa continue s-o primeasca
+# in_lane_positioning/lane_information, exact ca inainte -- doar sursa
+# imaginii se schimba, nu si topicul/formatul. Harta de adancime (care are
+# nevoie de AMBII ochi, calculata intern de SDK) ramane doar aici, folosita
+# intern pt distanta la semne -- linia de scanare (line detection) nu are
+# nevoie de ea, deci nu se publica separat.
 import os
 import sys
 
@@ -33,6 +42,8 @@ if os.path.isdir(_detection_dir):
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import Header
+from sensor_msgs.msg import Image
+from cv_bridge import CvBridge
 
 from traffic_sign_msgs.msg import TrafficSign, TrafficSignArray
 
@@ -63,6 +74,13 @@ class TrafficSignNode(Node):
 
         self.publisher = self.create_publisher(TrafficSignArray, '/traffic_signs', 10)
 
+        # re-publicam imaginea stanga pe /ZEDcam/image_raw -- acelasi topic
+        # pe care il astepta deja in_lane_positioning/lane_information de la
+        # usb_cam, ca line detection sa continue sa functioneze neschimbat,
+        # chiar daca acum camera fizica e deschisa doar aici
+        self.bridge = CvBridge()
+        self.image_publisher = self.create_publisher(Image, '/ZEDcam/image_raw', 10)
+
         # perioada calculata din FPS-ul configurat in sistem_hibrid.py, ca
         # sa nu incercam sa citim cadre mai repede decat poate camera
         period_s = 1.0 / float(getattr(sh, 'FRAME_FPS', 15))
@@ -82,6 +100,12 @@ class TrafficSignNode(Node):
 
         self.zed.retrieve_image(self.image_mat, sl.VIEW.LEFT)
         frame_bgr = cv2.cvtColor(self.image_mat.get_data(), cv2.COLOR_BGRA2BGR)
+
+        stamp = self.get_clock().now().to_msg()
+        img_msg = self.bridge.cv2_to_imgmsg(frame_bgr, encoding='bgr8')
+        img_msg.header.stamp = stamp
+        img_msg.header.frame_id = "zed_left_camera"
+        self.image_publisher.publish(img_msg)
 
         self.zed.retrieve_measure(self.depth_mat, sl.MEASURE.DEPTH)
         depth_map = self.depth_mat.get_data()
